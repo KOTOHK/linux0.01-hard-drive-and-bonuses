@@ -1,0 +1,31 @@
+--- a/fs/char_dev.c
++++ b/fs/char_dev.c
+@@ -33,8 +33,8 @@
+ 
+ static int rw_ttyx(int rw,unsigned minor,char * buf,int count)
+ {
+-	return ((rw==READ)?tty_read(minor?minor:1,buf,count):
+-		tty_write(minor?minor:1,buf,count));
++	return ((rw==READ)?tty_read(minor,buf,count):
++		tty_write(minor,buf,count));
+ }
+ 
+ static int rw_tty(int rw,unsigned minor,char * buf,int count)
+--- a/kernel/tty_io.c
++++ b/kernel/tty_io.c
+@@ -194,7 +194,6 @@
+ 
+ int tty_read(unsigned channel, char * buf, int nr)
+ {
+-	if (!channel) channel = 1;
+ 	struct tty_struct * tty;
+ 	char c, * b=buf;
+ 	int minimum,time,flag=0;
+@@ -256,7 +255,6 @@
+ 
+ int tty_write(unsigned channel, char * buf, int nr)
+ {
+-	if (!channel) channel = 1;
+ 	static int cr_flag=0;
+ 	struct tty_struct * tty;
+ 	char c, *b=buf;

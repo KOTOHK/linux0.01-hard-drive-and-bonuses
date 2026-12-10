@@ -1,0 +1,16 @@
+#cloud-config
+hostname: builder
+manage_etc_hosts: true
+users:
+  - name: builder
+    gecos: Linux 0.01 builder
+    groups: [sudo]
+    sudo: ALL=(ALL) NOPASSWD:ALL
+    shell: /bin/bash
+    lock_passwd: true
+    ssh_authorized_keys:
+      - ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAICvCjdDyo86FsCN8G/S4PRlfA/NhrVbvq3/7nZPA2lGf linux01-builder
+ssh_pwauth: false
+disable_root: true
+package_update: false
+package_upgrade: false

@@ -1,0 +1,338 @@
+--- a/Makefile
++++ b/Makefile
+@@ -31,9 +31,11 @@
+ all:	Image
+ 
+ Image: boot/boot tools/system tools/build
+-	objcopy  -O binary -R .note -R .comment tools/system tools/system.bin
+ 	tools/build boot/boot tools/system.bin > Image
+-#	sync
++	truncate -s 1474560 Image
++
++tools/system.bin: tools/system
++	objcopy -O binary -R .note -R .comment tools/system tools/system.bin
+ 
+ tools/build: tools/build.c
+ 	$(CC) $(CFLAGS) \
+@@ -61,8 +63,8 @@
+ lib/lib.a:
+ 	(cd lib; make)
+ 
+-boot/boot:	boot/boot.s tools/system
+-	(echo -n "SYSSIZE = (";stat -c%s tools/system \
++boot/boot:	boot/boot.s tools/system.bin
++	(echo -n "SYSSIZE = (";stat -c%s tools/system.bin \
+ 		| tr '\012' ' '; echo "+ 15 ) / 16") > tmp.s
+ 	cat boot/boot.s >> tmp.s
+ 	$(AS86) -o boot/boot.o tmp.s
+--- a/fs/char_dev.c
++++ b/fs/char_dev.c
+@@ -2,12 +2,16 @@
+ 
+ #include <linux/sched.h>
+ #include <linux/kernel.h>
++#include <asm/segment.h>
+ 
+ extern int tty_read(unsigned minor,char * buf,int count);
+ extern int tty_write(unsigned minor,char * buf,int count);
++extern int rw_vga(int rw,unsigned int minor,char * buf,int count);
++extern int rw_dsp(int rw,unsigned int minor,char * buf,int count);
+ 
+ static int rw_ttyx(int rw,unsigned minor,char * buf,int count);
+ static int rw_tty(int rw,unsigned minor,char * buf,int count);
++static int rw_memory(int rw,unsigned minor,char * buf,int count);
+ 
+ typedef int (*crw_ptr)(int rw,unsigned minor,char * buf,int count);
+ 
+@@ -15,18 +19,22 @@
+ 
+ static crw_ptr crw_table[]={
+ 	NULL,		/* nodev */
+-	NULL,		/* /dev/mem */
++	rw_memory,	/* /dev/mem */
+ 	NULL,		/* /dev/fd */
+ 	NULL,		/* /dev/hd */
+ 	rw_ttyx,	/* /dev/ttyx */
+ 	rw_tty,		/* /dev/tty */
+ 	NULL,		/* /dev/lp */
+-	NULL};		/* unnamed pipes */
++	NULL,		/* unnamed pipes */
++	NULL,		/* 8 */
++	NULL,		/* 9 */
++	rw_vga,		/* /dev/vga (10) */
++	rw_dsp};	/* /dev/dsp (11) */
+ 
+ static int rw_ttyx(int rw,unsigned minor,char * buf,int count)
+ {
+-	return ((rw==READ)?tty_read(minor,buf,count):
+-		tty_write(minor,buf,count));
++	return ((rw==READ)?tty_read(minor?minor:1,buf,count):
++		tty_write(minor?minor:1,buf,count));
+ }
+ 
+ static int rw_tty(int rw,unsigned minor,char * buf,int count)
+@@ -36,6 +44,31 @@
+ 	return rw_ttyx(rw,current->tty,buf,count);
+ }
+ 
++/*
++ * Minimal memory character devices:
++ *   1,3 = /dev/null   1,5 = /dev/zero   1,7 = /dev/full
++ * Other minors are rejected instead of panicking.
++ */
++static int rw_memory(int rw,unsigned minor,char * buf,int count)
++{
++	int i;
++
++	switch (minor) {
++	case 3:				/* /dev/null */
++		return (rw==READ) ? 0 : count;
++	case 5:				/* /dev/zero */
++		if (rw != READ)
++			return count;
++		for (i=0 ; i<count ; i++)
++			put_fs_byte(0,buf+i);
++		return count;
++	case 7:				/* /dev/full */
++		return (rw==READ) ? 0 : -ENOSPC;
++	default:
++		return -EINVAL;
++	}
++}
++
+ int rw_char(int rw,int dev, char * buf, int count)
+ {
+ 	crw_ptr call_addr;
+--- a/fs/ioctl.c
++++ b/fs/ioctl.c
+@@ -5,6 +5,8 @@
+ #include <linux/sched.h>
+ 
+ extern int tty_ioctl(int dev, int cmd, int arg);
++extern int vga_ioctl(int dev, int cmd, int arg);
++extern int dsp_ioctl(int dev, int cmd, int arg);
+ 
+ typedef int (*ioctl_ptr)(int dev,int cmd,int arg);
+ 
+@@ -18,7 +20,11 @@
+ 	tty_ioctl,	/* /dev/ttyx */
+ 	tty_ioctl,	/* /dev/tty */
+ 	NULL,		/* /dev/lp */
+-	NULL};		/* named pipes */
++	NULL,		/* named pipes */
++	NULL,		/* 8 */
++	NULL,		/* 9 */
++	vga_ioctl,	/* /dev/vga (10) */
++	dsp_ioctl};	/* /dev/dsp (11) */
+ 	
+ 
+ int sys_ioctl(unsigned int fd, unsigned int cmd, unsigned long arg)
+--- a/init/main.c
++++ b/init/main.c
+@@ -117,7 +117,7 @@
+ }
+ 
+ static char * argv[] = { "/bin/sh",NULL };
+-static char * envp[] = { "HOME=/root","PATH=/bin","PWD=/", NULL };
++static char * envp[] = { "HOME=/root","PATH=/bin:/usr/bin","PWD=/","ENV=/etc/profile", NULL };
+ 
+ void init(void)
+ {
+--- a/kernel/Makefile
++++ b/kernel/Makefile
+@@ -27,7 +27,7 @@
+ OBJS  = sched.o system_call.o traps.o asm.o fork.o \
+ 	panic.o printk.o vsprintf.o tty_io.o console.o \
+ 	keyboard.o rs_io.o hd.o sys.o exit.o serial.o \
+-	mktime.o
++	mktime.o vga.o dsp.o
+ 
+ kernel.o: $(OBJS)
+ 	$(LD) -r -o kernel.o $(OBJS)
+--- a/kernel/tty_io.c
++++ b/kernel/tty_io.c
+@@ -42,7 +42,7 @@
+ 		{0,
+ 		OPOST|ONLCR,	/* change outgoing NL to CRNL */
+ 		0,
+-		ICANON | ECHO | ECHOCTL | ECHOKE,
++		ICANON | ECHO | ECHOCTL | ECHOKE | ISIG,
+ 		0,		/* console termio */
+ 		INIT_C_CC},
+ 		0,			/* initial pgrp */
+@@ -53,9 +53,9 @@
+ 		{0,0,0,0,""}		/* console secondary queue */
+ 	},{
+ 		{0, /*IGNCR*/
+-		OPOST | ONLRET,		/* change outgoing NL to CR */
++		OPOST | ONLCR,		/* change outgoing NL to CRNL */
+ 		B2400 | CS8,
+-		0,
++		ICANON | ECHO | ECHOCTL | ECHOK | ISIG,
+ 		0,
+ 		INIT_C_CC},
+ 		0,
+@@ -66,9 +66,9 @@
+ 		{0,0,0,0,""}
+ 	},{
+ 		{0, /*IGNCR*/
+-		OPOST | ONLRET,		/* change outgoing NL to CR */
++		OPOST | ONLCR,		/* change outgoing NL to CRNL */
+ 		B2400 | CS8,
+-		0,
++		ICANON | ECHO | ECHOCTL | ECHOK | ISIG,
+ 		0,
+ 		INIT_C_CC},
+ 		0,
+@@ -194,6 +194,7 @@
+ 
+ int tty_read(unsigned channel, char * buf, int nr)
+ {
++	if (!channel) channel = 1;
+ 	struct tty_struct * tty;
+ 	char c, * b=buf;
+ 	int minimum,time,flag=0;
+@@ -255,6 +256,7 @@
+ 
+ int tty_write(unsigned channel, char * buf, int nr)
+ {
++	if (!channel) channel = 1;
+ 	static int cr_flag=0;
+ 	struct tty_struct * tty;
+ 	char c, *b=buf;
+--- a/kernel/keyboard.s
++++ b/kernel/keyboard.s
+@@ -219,53 +219,46 @@
+ 	.long 0x455b5b1b,0x465b5b1b,0x475b5b1b,0x485b5b1b
+ 	.long 0x495b5b1b,0x4a5b5b1b,0x4b5b5b1b,0x4c5b5b1b
+ 
++/*
++ * US keyboard layout (replaces the original Finnish/Nordic tables).
++ * Generated by scripts/patch_keyboard_us.py.
++ */
+ key_map:
+ 	.byte 0,27
+-	.ascii "1234567890-="	/* .ascii "1234567890+'" */
++	.ascii "1234567890-="
+ 	.byte 127,9
+-	.ascii "qwertyuiop[]"	/* .ascii "qwertyuiop}" */
+-	.byte 10,0 				/* .byte 0,10,0 */
+-	.ascii "asdfghjkl;'`"	/* .ascii "asdfghjkl|{" */
+-	.byte 0					/* .byte 0,0 */
+-	.ascii "\\zxcvbnm,./"
++	.ascii "qwertyuiop[]"
++	.byte 10,0
++	.ascii "asdfghjkl;'`"
++	.byte 0,92
++	.ascii "zxcvbnm,./"
+ 	.byte 0,'*,0,32		/* 36-39 */
+ 	.fill 16,1,0		/* 3A-49 */
+ 	.byte '-,0,0,0,'+	/* 4A-4E */
+ 	.byte 0,0,0,0,0,0,0	/* 4F-55 */
+-	.byte '<
++	.byte 92
+ 	.fill 10,1,0
+ 
+ shift_map:
+ 	.byte 0,27
+-	.ascii "!@#$%^&*()_+"	/* .ascii "!\"#$%&/()=?`" */
++	.ascii "!@#$%^&*()_+"
+ 	.byte 127,9
+-	.ascii "QWERTYUIOP{}"	/* .ascii "QWERTYUIOP]^" */
++	.ascii "QWERTYUIOP{}"
+ 	.byte 10,0
+-	.ascii "ASDFGHJKL:\"~"	/* .ascii "ASDFGHJKL\\[" */
+-	.byte 0					/* .byte 0,0 * */
+-	.ascii "|ZXCVBNM<>?_" 	/* .ascii "*ZXCVBNM;:_" */
++	.ascii "ASDFGHJKL:"
++	.byte 34
++	.ascii "~"
++	.byte 0,124
++	.ascii "ZXCVBNM<>?"
+ 	.byte 0,'*,0,32		/* 36-39 */
+ 	.fill 16,1,0		/* 3A-49 */
+ 	.byte '-,0,0,0,'+	/* 4A-4E */
+ 	.byte 0,0,0,0,0,0,0	/* 4F-55 */
+-	.byte '>
++	.byte 124
+ 	.fill 10,1,0
+ 
+ alt_map:
+-	.byte 0,0
+-	.ascii "\0@\0$\0\0{[]}\\\0"
+-	.byte 0,0
+-	.byte 0,0,0,0,0,0,0,0,0,0,0
+-	.byte '~,10,0
+-	.byte 0,0,0,0,0,0,0,0,0,0,0
+-	.byte 0,0
+-	.byte 0,0,0,0,0,0,0,0,0,0,0
+-	.byte 0,0,0,0		/* 36-39 */
+-	.fill 16,1,0		/* 3A-49 */
+-	.byte 0,0,0,0,0		/* 4A-4E */
+-	.byte 0,0,0,0,0,0,0	/* 4F-55 */
+-	.byte '|
+-	.fill 10,1,0
++	.fill 97,1,0
+ 
+ /*
+  * do_self handles "normal" keys, ie keys that don't change meaning
+--- a/kernel/hd.c
++++ b/kernel/hd.c
+@@ -101,7 +101,6 @@
+ void rw_hd(int rw, struct buffer_head * bh)
+ {
+ 	unsigned int block,dev;
+-	unsigned int sec,head,cyl;
+ 
+ 	block = bh->b_blocknr << 1;
+ 	dev = MINOR(bh->b_dev);
+@@ -109,11 +108,12 @@
+ 		return;
+ 	block += hd[dev].start_sect;
+ 	dev /= 5;
+-	__asm__("divl %4":"=a" (block),"=d" (sec):"0" (block),"1" (0),
+-		"r" (hd_info[dev].sect));
+-	__asm__("divl %4":"=a" (cyl),"=d" (head):"0" (block),"1" (0),
+-		"r" (hd_info[dev].head));
+-	rw_abs_hd(rw,dev,sec+1,head,cyl,bh);
++	/*
++	 * LBA28: sector register = bits 0-7, cylinder = bits 8-23,
++	 * drive/head = bits 24-27. Geometry no longer matters.
++	 */
++	rw_abs_hd(rw,dev,block & 0xFF,(block>>24) & 0x0F,
++		  (block>>8) & 0xFFFF,bh);
+ }
+ 
+ /* This may be used only once, enforced by 'static int callable' */
+@@ -127,7 +127,7 @@
+ 		return -1;
+ 	callable = 0;
+ 	for (drive=0 ; drive<NR_HD ; drive++) {
+-		rw_abs_hd(READ,drive,1,0,0,(struct buffer_head *) start_buffer);
++		rw_abs_hd(READ,drive,0,0,0,(struct buffer_head *) start_buffer);
+ 		if (!start_buffer->b_uptodate) {
+ 			printk("Unable to read partition table of drive %d\n\r",
+ 				drive);
+@@ -182,6 +182,9 @@
+ 
+ 	if (drive>1 || head>15)
+ 		panic("Trying to write bad sector");
++	/* select the drive before polling its status */
++	outb_p(0xA0|(drive<<4), HD_DATA+6);
++	(void) inb_p(HD_STATUS);
+ 	if (!controller_ready())
+ 		panic("HD controller not ready");
+ 	do_hd = intr_addr;
+@@ -192,8 +195,10 @@
+ 	outb_p(sect,++port);
+ 	outb_p(cyl,++port);
+ 	outb_p(cyl>>8,++port);
+-	/*0xB0 for slave, 0xA0 for master*/
+-	outb_p(0xB0|(drive<<4)|head,++port);
++	if (cmd == WIN_SPECIFY)
++		outb_p(0xA0|(drive<<4)|head,++port);
++	else
++		outb_p(0xE0|(drive<<4)|head,++port);
+ 	outb(cmd,++port);
+ }
+ 
